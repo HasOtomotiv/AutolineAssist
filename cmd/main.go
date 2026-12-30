@@ -51,6 +51,17 @@ func einvoiceinfo(ctx *echo.Context) (err error) {
 	}
 }
 
+// requireLoc rejects requests whose Loc is not a two-digit company code. Loc
+// becomes part of the table name, so it must never reach the SQL unchecked.
+func requireLoc(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(ctx *echo.Context) error {
+		if !locPattern.MatchString(ctx.Param("Loc")) {
+			return ctx.JSON(http.StatusBadRequest, map[string]string{"code": "invalid_input", "message": "Loc must be a two-digit company code"})
+		}
+		return next(ctx)
+	}
+}
+
 func PORecords(ctx *echo.Context) (err error) {
 
 	fileType := ctx.Param("Type")
@@ -228,9 +239,9 @@ func main() {
 
 	api := e.Group("/api")
 	api.GET("/einvoiceinfo/:DocNumber", einvoiceinfo)
-	api.GET("/getporecords/:Type/:Loc/:PONumber", PORecords)
-	api.GET("/getwiprecords/:Type/:Loc/:WIPNumber", WIPRecords)
-	api.GET("/getwipallrecords/:Loc/:WIPNumber", WIPALLRecords)
+	api.GET("/getporecords/:Type/:Loc/:PONumber", PORecords, requireLoc)
+	api.GET("/getwiprecords/:Type/:Loc/:WIPNumber", WIPRecords, requireLoc)
+	api.GET("/getwipallrecords/:Loc/:WIPNumber", WIPALLRecords, requireLoc)
 	api.GET("/invoicecompare", invoiceCompare)
 
 	e.GET("/*", echo.WrapHandler(http.FileServer(statikFS)))
