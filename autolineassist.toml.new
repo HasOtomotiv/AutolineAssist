@@ -1,2 +1,13 @@
 AutolineDS="DSN=Autoline;UID=odbc-user;PWD=***;SERVER=autoline.daimler.com.tr,790;DBNAME=newhas;LUID=odbc-user;"
 port=8080
+# "debug" (default) or "info" = no SQL queries in the log, see setup.md
+#log_level="info"
+
+# e-document integrator, for the invoice comparison
+[edoc]
+# "elogo" or "efinans"
+provider = "elogo"
+user = ""
+password = ""
+# Tax number of the receiving company, required for efinans only
+vkn = ""

@@ -79,3 +79,29 @@ func TestForeignCurrencyWithoutRateSkipsPrice(t *testing.T) {
 		t.Errorf("status %s", res.Rows[0].Status)
 	}
 }
+
+func TestGroupsBothSidesFirst(t *testing.T) {
+	received := []db.GoodsReceiptLine{
+		{PurchaseOrderNo: 1, PartNumber: "MA906 460 17 00", Quantity: 2, UnitPrice: 50},
+		{PurchaseOrderNo: 2, PartNumber: "MA 906 460 17 00", Quantity: 3, UnitPrice: 50},
+	}
+	inv := &invoice.Invoice{PriceComparable: true, Lines: []invoice.Line{
+		line(1, 50, "A9064601700"), line(4, 200, "A 906 460 17 00"),
+		line(1, 5, "X-1"), line(2, 10, "x 1"), // only on the invoice
+	}}
+	res := Compare(received, inv)
+	if len(res.Rows) != 2 {
+		t.Fatalf("%d rows, want 2", len(res.Rows))
+	}
+	both, only := res.Rows[0], res.Rows[1]
+	if both.Key != "A9064601700" || both.Status != StatusMatch || both.Autoline.Quantity != 5 || both.Invoice.Quantity != 5 ||
+		both.Autoline.Lines != 2 || both.Invoice.Lines != 2 {
+		t.Errorf("%+v %+v %+v", both, both.Autoline, both.Invoice)
+	}
+	if only.Key != "X1" || only.Status != StatusOnlyInvoice || only.Invoice.Quantity != 3 || only.Invoice.Lines != 2 {
+		t.Errorf("%+v %+v", only, only.Invoice)
+	}
+	if res.Autoline.Lines != 2 || res.Invoice.Lines != 4 {
+		t.Errorf("line totals %d and %d", res.Autoline.Lines, res.Invoice.Lines)
+	}
+}

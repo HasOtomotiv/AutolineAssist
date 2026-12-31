@@ -38,11 +38,22 @@ type Invoice struct {
 // Line is one invoice line. Codes lists every value that may be the part
 // number, most reliable first.
 type Line struct {
-	Codes    []string
-	Name     string
-	Quantity float64
+	Codes            []string `json:"-"`
+	SellerCode       string   `json:"sellerCode"`
+	ManufacturerCode string   `json:"manufacturerCode"`
+	BuyerCode        string   `json:"buyerCode"`
+	Name             string   `json:"name"`
+	Quantity         float64  `json:"quantity"`
 	// Amount is the line total after line discounts, without VAT.
-	Amount float64
+	Amount float64 `json:"amount"`
+}
+
+// UnitPrice is the net price of one unit.
+func (l Line) UnitPrice() float64 {
+	if l.Quantity == 0 {
+		return 0
+	}
+	return l.Amount / l.Quantity
 }
 
 type money struct {
@@ -128,7 +139,14 @@ func Parse(data []byte) (*Invoice, error) {
 		}
 	}
 	for _, l := range u.Lines {
-		line := Line{Name: strings.TrimSpace(l.Item.Name), Quantity: l.Quantity, Amount: l.Amount.Value}
+		line := Line{
+			SellerCode:       strings.TrimSpace(l.Item.Seller),
+			ManufacturerCode: strings.TrimSpace(l.Item.Manufacturer),
+			BuyerCode:        strings.TrimSpace(l.Item.Buyer),
+			Name:             strings.TrimSpace(l.Item.Name),
+			Quantity:         l.Quantity,
+			Amount:           l.Amount.Value,
+		}
 		if inv.PriceComparable && !strings.EqualFold(l.Amount.Currency, "TRY") {
 			line.Amount *= inv.ExchangeRate
 		}

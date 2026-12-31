@@ -20,3 +20,4 @@ edoc.toml
 autolineassist.toml
 statik/
 doc/
+logs/

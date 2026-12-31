@@ -2,29 +2,39 @@ package main
 
 import (
 	"AutolineAssist/internal/db"
-	_ "AutolineAssist/statik"
+	"AutolineAssist/webui"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
-
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/BurntSushi/toml"
 	_ "github.com/alexbrainman/odbc"
-	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
-	"github.com/rakyll/statik/fs"
 	log "github.com/sirupsen/logrus"
 )
+
+// configFile also has the [edoc] section, which is read by package invoice.
+const configFile = "autolineassist.toml"
+
+// basePath is the URL path of the application. It must match "base" in
+// webui/vite.config.ts.
+const basePath = "/AutolineAssist"
 
 type Config struct {
 	AutolineDS string
 	Port       uint32
+	// LogLevel is "info" or "debug", see setup.md.
+	LogLevel string `toml:"log_level"`
 }
 
 func Right(str string, num int) string {
@@ -39,16 +49,16 @@ func Right(str string, num int) string {
 	return str[num:]
 }
 
-func einvoiceinfo(ctx *echo.Context) (err error) {
-	docNumber := ctx.Param("DocNumber")
-	ii, err := db.GetInvoiceInfo(docNumber)
-
-	if err == nil {
-		return ctx.JSON(http.StatusOK, map[string]any{"data": ii, "err": err})
-	} else {
-		return ctx.JSON(http.StatusOK, map[string]any{"data": nil, "err": err})
-
+// einvoiceinfo answers with data = null when the document does not exist.
+func einvoiceinfo(ctx *echo.Context) error {
+	info, err := db.GetInvoiceInfo(ctx.Param("DocNumber"))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ctx.JSON(http.StatusOK, map[string]any{"data": nil})
 	}
+	if err != nil {
+		return apiError(ctx, http.StatusInternalServerError, "database", "invoice could not be read", err)
+	}
+	return ctx.JSON(http.StatusOK, map[string]any{"data": info})
 }
 
 // requireLoc rejects requests whose Loc is not a two-digit company code. Loc
@@ -70,21 +80,26 @@ func PORecords(ctx *echo.Context) (err error) {
 
 	poRecords, err := db.GetPORecords(loc, poNumber)
 	if err != nil {
-		log.Errorf("error retrieving PORecords from DB, Error: %s", err.Error())
+		log.StandardLogger().Logf(db.ErrorLevel(err), "error retrieving PORecords from DB, Error: %s", err.Error())
+		return apiError(ctx, http.StatusInternalServerError, "database", "purchase order could not be read", err)
 	}
-
-	log.Infof("Kayıt sayısı: %d", len(poRecords))
+	if len(poRecords) == 0 {
+		return apiError(ctx, http.StatusNotFound, "not_found", "purchase order not found or without parts", nil)
+	}
 
 	soStr := ""
 
 	chassisNumbers := make(map[int32]string)
 	for _, poRecord := range poRecords {
+		if strings.TrimSpace(poRecord.PartNumber) == "" {
+			continue // a line without a part cannot be ordered
+		}
 		headerLogMagic := poRecord.HeaderLogMagic
 		chassisNumber := ""
 		if headerLogMagic > 0 {
 			if _, ok := chassisNumbers[headerLogMagic]; !ok {
 				chassisNumber, err = db.GetChassisNumber(loc, headerLogMagic)
-				log.Printf("chassisNumber: %s, headerLogMagic: %v\n", chassisNumber, headerLogMagic)
+				log.Tracef("chassisNumber: %s, headerLogMagic: %v\n", chassisNumber, headerLogMagic)
 				if len(chassisNumber) < 17 {
 					chassisNumber = ""
 				}
@@ -93,7 +108,9 @@ func PORecords(ctx *echo.Context) (err error) {
 				}
 				if err != nil {
 					chassisNumber = ""
-					log.Errorf("error retrieving chassis number from DB, Error: %s", err.Error())
+					if !errors.Is(err, sql.ErrNoRows) {
+						log.StandardLogger().Logf(db.ErrorLevel(err), "error retrieving chassis number from DB, Error: %s", err.Error())
+					}
 				} else {
 					chassisNumbers[headerLogMagic] = chassisNumber
 				}
@@ -101,16 +118,9 @@ func PORecords(ctx *echo.Context) (err error) {
 				chassisNumber = chassisNumbers[headerLogMagic]
 			}
 		}
-		log.Printf("chassisNumber: %s, headerLogMagic: %v\n", chassisNumber, headerLogMagic)
+		log.Tracef("chassisNumber: %s, headerLogMagic: %v\n", chassisNumber, headerLogMagic)
 
-		partNumber := strings.TrimSpace(poRecord.PartNumber)
-		if partNumber[0] == 'M' {
-			partNumber = partNumber[1:]
-		}
-
-		if partNumber[0] == 'D' {
-			partNumber = partNumber[1:]
-		}
+		partNumber := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(poRecord.PartNumber), "M"), "D")
 		partNumber = strings.Replace(partNumber, " ", "", -1)
 		partNumber = strings.Replace(partNumber, "/", "", -1)
 
@@ -141,11 +151,13 @@ func WIPRecords(ctx *echo.Context) (err error) {
 	loc := ctx.Param("Loc")
 	wipNumber := ctx.Param("WIPNumber")
 
-	log.Infof("Start %s\n", fileType)
-
 	wipRecords, err := db.GetWIPRecords(loc, wipNumber)
 	if err != nil {
-		log.Errorf("error retrieving WIPRecords from DB, Error: %s", err.Error())
+		log.StandardLogger().Logf(db.ErrorLevel(err), "error retrieving WIPRecords from DB, Error: %s", err.Error())
+		return apiError(ctx, http.StatusInternalServerError, "database", "WIP could not be read", err)
+	}
+	if len(wipRecords) == 0 {
+		return apiError(ctx, http.StatusNotFound, "not_found", "WIP not found or without parts", nil)
 	}
 
 	soStr := ""
@@ -188,46 +200,82 @@ func WIPALLRecords(ctx *echo.Context) (err error) {
 
 	wipAllRecords, err := db.GetWIPAllRecords(loc, wipNumber)
 	if err != nil {
-		log.Errorf("error retrieving WIPRecords from DB, Error: %s", err.Error())
+		log.StandardLogger().Logf(db.ErrorLevel(err), "error retrieving WIPRecords from DB, Error: %s", err.Error())
+		return apiError(ctx, http.StatusInternalServerError, "database", "WIP could not be read", err)
 	}
 
 	return ctx.JSON(http.StatusOK, wipAllRecords)
 }
 
 func main() {
-	var err error
-	var cfg Config
-
-	log.SetLevel(log.WarnLevel)
-
-	log.Infof("Start %s\n", time.Now().Format(time.RFC3339))
-
-	if _, err := toml.DecodeFile("autolineassist.toml", &cfg); err != nil {
-		log.Errorf("Error Decode autolineassist.toml :", err.Error())
-		os.Exit(2)
+	if len(os.Args) > 1 {
+		if err := serviceCommand(os.Args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if isService() {
+		runService()
 		return
 	}
 
-	statikFS, err := fs.New()
+	// Started by hand: everything goes to the console, also every query.
+	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatal(err)
 	}
+	level, err := parseLogLevel(cfg.LogLevel, log.DebugLevel)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.SetLevel(level)
 
-	autolineDS := cfg.AutolineDS
-	port := cfg.Port
-	if port == 0 {
-		port = 8080
+	// Graceful shutdown on Ctrl+C / SIGTERM
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg, func() {}); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func loadConfig() (Config, error) {
+	var cfg Config
+	if _, err := toml.DecodeFile(configFile, &cfg); err != nil {
+		return cfg, fmt.Errorf("read %s: %w", configFile, err)
+	}
+	if cfg.Port == 0 {
+		cfg.Port = 8080
+	}
+	return cfg, nil
+}
+
+// buildVersion is the git tag or commit that Go stamped into the exe.
+func buildVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "unknown"
+}
+
+// run serves the application until ctx is cancelled. ready is called when the
+// port is open.
+func run(ctx context.Context, cfg Config, ready func()) error {
+	webFiles, err := webui.Handler()
+	if err != nil {
+		return fmt.Errorf("embedded web files: %w", err)
 	}
 
-	db.Db, err = sqlx.Open("odbc", autolineDS)
+	db.Db, err = db.Open("odbc", cfg.AutolineDS)
 	if err != nil {
-		log.Fatal("Open ODBC failed (%v).", err)
+		return fmt.Errorf("open ODBC: %w", err)
 	}
 	defer db.Db.Close()
 
 	e := echo.New()
+	e.Logger = slog.New(slog.NewTextHandler(log.StandardLogger().WriterLevel(log.DebugLevel), nil))
 	// Middleware
-	e.Use(middleware.RequestLogger())
+	e.Use(requestLogger())
 	e.Use(middleware.Recover())
 
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
@@ -237,24 +285,59 @@ func main() {
 		AllowHeaders: []string{echo.HeaderAuthorization, echo.HeaderOrigin, "Cache-Control", echo.HeaderXRequestedWith, echo.HeaderContentType, echo.HeaderAccept},
 	}))
 
-	api := e.Group("/api")
+	api := e.Group(basePath + "/api")
 	api.GET("/einvoiceinfo/:DocNumber", einvoiceinfo)
 	api.GET("/getporecords/:Type/:Loc/:PONumber", PORecords, requireLoc)
 	api.GET("/getwiprecords/:Type/:Loc/:WIPNumber", WIPRecords, requireLoc)
 	api.GET("/getwipallrecords/:Loc/:WIPNumber", WIPALLRecords, requireLoc)
+	api.GET("/goodsreceipt", goodsReceipt)
+	api.GET("/invoicelines", invoiceLines)
 	api.GET("/invoicecompare", invoiceCompare)
 
-	e.GET("/*", echo.WrapHandler(http.FileServer(statikFS)))
-
-	// Graceful shutdown on Ctrl+C / SIGTERM
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	e.GET(basePath+"/*", echo.WrapHandler(http.StripPrefix(basePath, webFiles)))
+	// URL paths are case-sensitive; also accept the address typed in lower case.
+	lower := strings.ToLower(basePath)
+	for _, path := range []string{"/", basePath, lower, lower + "/"} {
+		e.GET(path, func(ctx *echo.Context) error {
+			return ctx.Redirect(http.StatusFound, basePath+"/")
+		})
+	}
 
 	sc := echo.StartConfig{
-		Address:    fmt.Sprintf(":%d", port),
+		Address:    fmt.Sprintf(":%d", cfg.Port),
 		HideBanner: true,
+		HidePort:   true,
+		ListenerAddrFunc: func(addr net.Addr) {
+			log.WithFields(log.Fields{"version": buildVersion(), "address": addr.String() + basePath}).Info("server started")
+			ready()
+		},
 	}
 	if err := sc.Start(ctx, e); err != nil {
-		log.Fatalf("HTTP server failed: %v", err)
+		return fmt.Errorf("HTTP server: %w", err)
 	}
+	return nil
+}
+
+// requestLogger logs requests at debug level, and unexpected errors such as a
+// panic at error level.
+func requestLogger() echo.MiddlewareFunc {
+	return middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
+		LogLatency:  true,
+		LogRemoteIP: true,
+		LogMethod:   true,
+		LogURI:      true,
+		LogStatus:   true,
+		HandleError: true,
+		LogValuesFunc: func(_ *echo.Context, v middleware.RequestLoggerValues) error {
+			entry := log.WithFields(log.Fields{
+				"method": v.Method, "uri": v.URI, "status": v.Status, "ip": v.RemoteIP, "ms": v.Latency.Milliseconds(),
+			})
+			if v.Error != nil && v.Status >= http.StatusInternalServerError {
+				entry.WithError(v.Error).Error("request failed")
+			} else {
+				entry.Debug("request")
+			}
+			return nil
+		},
+	})
 }

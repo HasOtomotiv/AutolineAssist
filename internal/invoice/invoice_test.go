@@ -146,16 +146,33 @@ func TestFetchEFinans(t *testing.T) {
 }
 
 func TestLoadConfig(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "edoc.toml")
+	file := filepath.Join(t.TempDir(), "config.toml")
 	if _, err := LoadConfig(file); !errors.Is(err, ErrNotConfigured) {
 		t.Errorf("missing file: %v", err)
 	}
-	os.WriteFile(file, []byte("provider = \"efinans\"\nuser = \"u\"\npassword = \"p\"\n"), 0o600)
+	os.WriteFile(file, []byte("AutolineDS=\"x\"\nport=8080\n"), 0o600)
+	if _, err := LoadConfig(file); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("no [edoc] section: %v", err)
+	}
+	os.WriteFile(file, []byte("AutolineDS=\"x\"\nport=8080\n\n[edoc]\nprovider = \"efinans\"\nuser = \"u\"\npassword = \"p\"\n"), 0o600)
 	if _, err := LoadConfig(file); !errors.Is(err, ErrNotConfigured) {
 		t.Errorf("efinans without vkn: %v", err)
 	}
-	os.WriteFile(file, []byte("provider = \"elogo\"\nuser = \"u\"\npassword = \"p\"\n"), 0o600)
+	os.WriteFile(file, []byte("AutolineDS=\"x\"\nport=8080\n\n[edoc]\nprovider = \"elogo\"\nuser = \"u\"\npassword = \"p\"\n"), 0o600)
 	if c, err := LoadConfig(file); err != nil || c.User != "u" {
 		t.Errorf("%+v %v", c, err)
+	}
+}
+
+func TestReadableFault(t *testing.T) {
+	raw := errors.New(`elogo login: HTTP Status 500: <s:Envelope><s:Body><s:Fault><faultcode>s:IdmLoginFailed</faultcode>` +
+		`<faultstring xml:lang="tr-TR">Kullanıcı adı veya şifre hatalı &amp; kapalı.</faultstring></s:Fault></s:Body></s:Envelope>`)
+	want := "elogo login: HTTP Status 500: Kullanıcı adı veya şifre hatalı & kapalı. (IdmLoginFailed)"
+	if got := readableFault(raw).Error(); got != want {
+		t.Errorf("got %q", got)
+	}
+	plain := errors.New("dial tcp: timeout")
+	if readableFault(plain) != plain {
+		t.Error("a plain error must stay unchanged")
 	}
 }

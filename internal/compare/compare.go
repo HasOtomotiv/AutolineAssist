@@ -14,7 +14,7 @@ import (
 
 // PriceTolerance is the largest unit price difference (TRY) that still counts
 // as equal. The invoice unit price is derived from a line total rounded to two
-// decimals.
+// decimals. The UI applies the tolerance of the user to the same rows.
 const PriceTolerance = 0.01
 
 const quantityTolerance = 0.0001
@@ -38,9 +38,13 @@ type Side struct {
 }
 
 func (s *Side) add(quantity, amount float64) {
-	s.Quantity += quantity
-	s.Amount += amount
-	s.Lines++
+	s.merge(Side{Quantity: quantity, Amount: amount, Lines: 1})
+}
+
+func (s *Side) merge(o Side) {
+	s.Quantity += o.Quantity
+	s.Amount += o.Amount
+	s.Lines += o.Lines
 	if s.Quantity != 0 {
 		s.UnitPrice = s.Amount / s.Quantity
 	}
@@ -49,6 +53,7 @@ func (s *Side) add(quantity, amount float64) {
 // Row is one part. A side is nil when the part is missing there. Differences
 // are invoice minus Autoline.
 type Row struct {
+	Key          string  `json:"key"`
 	PartNumber   string  `json:"partNumber"`
 	InvoiceCode  string  `json:"invoiceCode"`
 	Name         string  `json:"name"`
@@ -79,9 +84,10 @@ func normalize(code string) string {
 	}, code)
 }
 
-// autolineKey removes the Autoline franchise prefix the same way as the order
-// export: a leading M, then a leading D.
-func autolineKey(partNumber string) string {
+// Key simplifies a part number so that both sides can be grouped: only letters
+// and digits, upper case, without the Autoline franchise prefix. The prefix is
+// removed the same way as in the order export: a leading M, then a leading D.
+func Key(partNumber string) string {
 	full := normalize(partNumber)
 	key := strings.TrimPrefix(strings.TrimPrefix(full, "M"), "D")
 	if key == "" {
@@ -90,46 +96,86 @@ func autolineKey(partNumber string) string {
 	return key
 }
 
-// Compare groups both lists by part number and compares them. Several lines of
-// the same part are added up; their unit price is the weighted average.
-func Compare(received []db.GoodsReceiptLine, inv *invoice.Invoice) Result {
-	res := Result{Rows: []*Row{}, Counts: map[string]int{}}
-	byKey := map[string]*Row{}
+// InvoiceKey is the key of an invoice line: that of its most reliable code.
+func InvoiceKey(l invoice.Line) string {
+	if len(l.Codes) == 0 {
+		return ""
+	}
+	return Key(l.Codes[0])
+}
 
+// invoiceGroup is the sum of the invoice lines with the same key.
+type invoiceGroup struct {
+	Side
+	key   string
+	name  string
+	codes []string
+}
+
+func groupReceived(received []db.GoodsReceiptLine) []*Row {
+	var rows []*Row
+	byKey := map[string]*Row{}
 	for _, l := range received {
-		key := autolineKey(l.PartNumber)
+		key := Key(l.PartNumber)
 		row := byKey[key]
 		if row == nil {
-			row = &Row{PartNumber: strings.TrimSpace(l.PartNumber), Autoline: &Side{}, Orders: []int64{}}
+			row = &Row{Key: key, PartNumber: strings.TrimSpace(l.PartNumber), Autoline: &Side{}, Orders: []int64{}}
 			byKey[key] = row
-			res.Rows = append(res.Rows, row)
+			rows = append(rows, row)
 		}
-		amount := l.UnitPrice * l.Quantity
-		row.Autoline.add(l.Quantity, amount)
-		res.Autoline.add(l.Quantity, amount)
+		row.Autoline.add(l.Quantity, l.UnitPrice*l.Quantity)
 		if order := int64(l.PurchaseOrderNo); !slices.Contains(row.Orders, order) {
 			row.Orders = append(row.Orders, order)
 		}
 	}
+	return rows
+}
 
-	for _, l := range inv.Lines {
-		row, code := findRow(byKey, l.Codes)
-		if row == nil {
-			key := normalize(code)
-			row = &Row{Orders: []int64{}}
-			// Lines without any code stay separate.
-			if key != "" {
-				byKey[key] = row
+func groupInvoice(lines []invoice.Line) []*invoiceGroup {
+	var groups []*invoiceGroup
+	byKey := map[string]*invoiceGroup{}
+	for _, l := range lines {
+		key := InvoiceKey(l)
+		g := byKey[key]
+		// Lines without any code stay separate.
+		if g == nil || key == "" {
+			g = &invoiceGroup{key: key, name: l.Name}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		g.add(l.Quantity, l.Amount)
+		for _, c := range l.Codes {
+			if !slices.Contains(g.codes, c) {
+				g.codes = append(g.codes, c)
 			}
+		}
+	}
+	return groups
+}
+
+// Compare first groups each list by Key and adds up quantities and amounts, then
+// compares the groups. The unit price of a group is its weighted average.
+func Compare(received []db.GoodsReceiptLine, inv *invoice.Invoice) Result {
+	res := Result{Rows: []*Row{}, Counts: map[string]int{}}
+	byKey := map[string]*Row{}
+	for _, row := range groupReceived(received) {
+		byKey[row.Key] = row
+		res.Rows = append(res.Rows, row)
+		res.Autoline.merge(*row.Autoline)
+	}
+	for _, g := range groupInvoice(inv.Lines) {
+		row, code := findRow(byKey, g.codes)
+		if row == nil {
+			row = &Row{Key: g.key, Orders: []int64{}}
 			res.Rows = append(res.Rows, row)
 		}
 		if row.Invoice == nil {
 			row.Invoice = &Side{}
 			row.InvoiceCode = code
-			row.Name = l.Name
+			row.Name = g.name
 		}
-		row.Invoice.add(l.Quantity, l.Amount)
-		res.Invoice.add(l.Quantity, l.Amount)
+		row.Invoice.merge(g.Side)
+		res.Invoice.merge(g.Side)
 	}
 
 	for _, row := range res.Rows {
@@ -139,15 +185,12 @@ func Compare(received []db.GoodsReceiptLine, inv *invoice.Invoice) Result {
 	return res
 }
 
-// findRow looks up every candidate code. Without a match it returns the first
-// code for display.
+// findRow looks for the Autoline group of any of the codes. Without a match it
+// returns the first code for display.
 func findRow(byKey map[string]*Row, codes []string) (*Row, string) {
 	for _, c := range codes {
-		if key := normalize(c); key != "" {
-			if row := byKey[key]; row != nil {
-				return row, c
-			}
-			if row := byKey[autolineKey(c)]; row != nil {
+		for _, key := range []string{normalize(c), Key(c)} {
+			if row := byKey[key]; row != nil && key != "" {
 				return row, c
 			}
 		}

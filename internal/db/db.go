@@ -3,12 +3,16 @@ package db
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"regexp"
 
 	"github.com/jmoiron/sqlx"
 	"golang.org/x/text/encoding/charmap"
 
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -16,6 +20,47 @@ import (
 type DB = sqlx.DB
 
 var Db *DB
+
+// slowQuery is the duration from which a query is logged as a warning.
+const slowQuery = 5 * time.Second
+
+// logQuery writes an executed query on one line, so it can be copied into
+// another SQL tool. Normal queries are logged at debug level, failed and slow
+// ones above it.
+func logQuery(query string, args []any, start time.Time, rows int, err error) {
+	elapsed := time.Since(start)
+	entry := log.WithFields(log.Fields{
+		"args": fmt.Sprint(args...),
+		"rows": rows,
+		"ms":   elapsed.Milliseconds(),
+	})
+	text := "SQL: " + strings.Join(strings.Fields(query), " ")
+	switch {
+	// No row is a normal answer; a cancelled query means that the user left.
+	case err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, context.Canceled):
+		entry.WithError(err).Log(ErrorLevel(err), text)
+	case elapsed >= slowQuery:
+		entry.Warn("slow " + text)
+	default:
+		entry.Debug(text)
+	}
+}
+
+// rowCount is the number of rows of a single-row query.
+func rowCount(err error) int {
+	if err != nil {
+		return 0
+	}
+	return 1
+}
+
+// selectRows runs a query that returns a list and logs it.
+func selectRows[T any](ctx context.Context, dest *[]T, query string, args ...any) error {
+	start := time.Now()
+	err := Db.SelectContext(ctx, dest, query, args...)
+	logQuery(query, args, start, len(*dest), err)
+	return err
+}
 
 func DecodeWindows1254(str string) string {
 	sr := strings.NewReader(str)
@@ -29,13 +74,14 @@ func GetInvoiceInfo(DocNumber string) (EInvoiceInfo, error) {
 
 	ii := EInvoiceInfo{}
 
-	err := Db.QueryRowx(`select top 1 UniqueDocRef, InvoiceID, CustCompanyName, PostingDate, UniqueDocKey, WIPNumber, InvoiceTotal, ReceiverEmail 
+	sqlQuery := `select top 1 UniqueDocRef, InvoiceID, CustCompanyName, PostingDate, UniqueDocKey, WIPNumber, InvoiceTotal, ReceiverEmail 
 								from CS_TR_EINVOICEHEADER 
-								where InvoiceID<>'' and UniqueDocKey=? and PostingDate>='2019/01/01'`, DocNumber).StructScan(&ii)
+								where InvoiceID<>'' and UniqueDocKey=? and PostingDate>='2019/01/01'`
+	start := time.Now()
+	err := Db.QueryRowx(sqlQuery, DocNumber).StructScan(&ii)
+	logQuery(sqlQuery, []any{DocNumber}, start, rowCount(err), err)
 
 	if err != nil {
-
-		log.Errorf("Read failed (%v).\n", err)
 		return ii, err
 	}
 
@@ -49,9 +95,7 @@ func GetPORecords(Loc string, PONumber string) ([]*PORecord, error) {
 	var PORecords []*PORecord
 
 	sqlQuery := fmt.Sprintf(`select WIPLineOrPONo, QuantityRequired, PartNumber, HeaderLogMagic001 from PC_%s_PurchaseTransactions where PurchaseOrderNo= ? order by PartNumberPacked`, Loc)
-	log.Debugf("PO Nomber: %s, orgu : %s", PONumber, sqlQuery)
-
-	err := Db.Select(&PORecords, sqlQuery, PONumber)
+	err := selectRows(context.Background(), &PORecords, sqlQuery, PONumber)
 
 	return PORecords, err
 }
@@ -59,10 +103,11 @@ func GetPORecords(Loc string, PONumber string) ([]*PORecord, error) {
 func GetChassisNumber(Loc string, RecordNumber int32) (string, error) {
 	// select ChassisNumber from SO_10_HeaderLog where RecordNumber=4791348
 	sqlQuery := fmt.Sprintf(`select ChassisNumber from SO_%s_HeaderLog where RecordNumber= ?`, Loc)
-	log.Debugf("RecordNumber: %d, orgu : %s", RecordNumber, sqlQuery)
 	chassisNumber := ""
 	//err := Db.Select(&chassisNumber, sqlQuery, RecordNumber)
+	start := time.Now()
 	err := Db.Get(&chassisNumber, sqlQuery, RecordNumber)
+	logQuery(sqlQuery, []any{RecordNumber}, start, rowCount(err), err)
 	return chassisNumber, err
 }
 
@@ -74,7 +119,7 @@ func GetWIPRecords(Loc string, WIPNumber string) ([]*WIPRecord, error) {
 								where WIPNumber= ?
 								order by LineNumber`, Loc)
 
-	err := Db.Select(&WIPRecords, sqlQuery, WIPNumber)
+	err := selectRows(context.Background(), &WIPRecords, sqlQuery, WIPNumber)
 
 	return WIPRecords, err
 }
@@ -88,7 +133,7 @@ UNION
 SELECT 'P' "LineType", ActualLineNoSort, PartNumber,"Description", OrderQuantity, SellingPrice  FROM SO_%s_PartsLines  WHERE (WIPNumber=?) AND (OrderStatus<>'D')AND (InvoiceStatus<>'X')
 `, Loc, Loc)
 
-	err := Db.Select(&WIPAllRecords, sqlQuery, WIPNumber, WIPNumber)
+	err := selectRows(context.Background(), &WIPAllRecords, sqlQuery, WIPNumber, WIPNumber)
 
 	for _, record := range WIPAllRecords {
 		record.Description = DecodeWindows1254(record.Description)
@@ -98,15 +143,36 @@ SELECT 'P' "LineType", ActualLineNoSort, PartNumber,"Description", OrderQuantity
 	return WIPAllRecords, err
 }
 
+var (
+	locPattern = regexp.MustCompile(`^[0-9]{2}$`)
+	grnPattern = regexp.MustCompile(`^[0-9A-Za-z/_-]{1,14}$`)
+	numPattern = regexp.MustCompile(`^[0-9]+$`)
+)
+
 // GetGoodsReceiptLines returns the received parts of a goods receipt number,
-// with the same filter and order as Autoline report F70. Loc becomes part of
-// the table name, so callers must validate it.
+// with the same filter and order as Autoline report F70.
+//
+// With a bound parameter for GoodsReceivedNo, a character column, the KISAM ODBC
+// driver returned no rows where the literal query did. The value is therefore written into the
+// query, which is safe only because both arguments are checked here first.
 func GetGoodsReceiptLines(ctx context.Context, Loc string, GoodsReceivedNo string) ([]GoodsReceiptLine, error) {
+	if !locPattern.MatchString(Loc) || !grnPattern.MatchString(GoodsReceivedNo) {
+		return nil, fmt.Errorf("invalid company code %q or goods receipt number %q", Loc, GoodsReceivedNo)
+	}
+	lines, err := selectGoodsReceipt(ctx, Loc, "'"+GoodsReceivedNo+"'")
+	if err == nil && len(lines) == 0 && numPattern.MatchString(GoodsReceivedNo) {
+		// A numeric comparison also matches values stored with padding.
+		lines, err = selectGoodsReceipt(ctx, Loc, GoodsReceivedNo)
+	}
+	return lines, err
+}
+
+func selectGoodsReceipt(ctx context.Context, loc, grnLiteral string) ([]GoodsReceiptLine, error) {
 	var lines []GoodsReceiptLine
 	sqlQuery := fmt.Sprintf(`select PurchaseOrderNo, PartNumber, QuantityReceived, PurchasePriceEach
 								from PC_%s_PurchaseTransactions
-								where GoodsReceivedNo= ? and QuantityReceived > 0
-								order by PurchaseOrderNo desc, PartNumberPacked`, Loc)
-	err := Db.SelectContext(ctx, &lines, sqlQuery, GoodsReceivedNo)
+								where GoodsReceivedNo = %s and QuantityReceived > 0
+								order by PurchaseOrderNo desc, PartNumberPacked`, loc, grnLiteral)
+	err := selectRows(ctx, &lines, sqlQuery)
 	return lines, err
 }

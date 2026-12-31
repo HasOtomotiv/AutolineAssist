@@ -15,24 +15,20 @@
 * Config dosyası: autolineassist.toml
 
 ## Programın derlenmesi:
+Gerekenler: Go, Node.js ve GNU make.
+
 ```bash
-# frontend
-cd webui
-npm install
-npm run build
-cd ..
-go mod download
-statik -src=webui/dist
-
-# run
-env CGO_ENABLED=0 GOOS=windows GOARCH=386 go run ./cmd
-
-# build
-env CGO_ENABLED=0 GOOS=windows GOARCH=386 go build -ldflags="-w -s" -o ./bin/AutolineAssist.exe ./cmd
-
+make            # arayüz + statik + bin/AutolineAssist.exe
+make backend    # yalnız exe
+make frontend   # yalnız arayüz (webui2/dist)
+make help       # tüm komutlar
 ```
 
-## Fatura karşılaştırma:
+Geliştirirken `make run` (sunucu) ve `make dev` (arayüz) ayrı pencerelerde çalıştırılır.
+
+`statik/` klasörü git'te yoktur. Yeni klonlanan projede önce `make` çalıştırılmalıdır.
+
+## Fatura <> İrsaliye karşılaştırma:
 İrsaliye numarasıyla Autoline'dan alınan parçaları, ETTN ile entegratörden (eLogo / eFinans) indirilen e-fatura satırlarıyla karşılaştırır.
 
 * Derlemek için `edoc-bridge` projesi bu klasörün yanında olmalıdır (`../edoc-bridge`).

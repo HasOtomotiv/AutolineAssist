@@ -1,0 +1,10 @@
+{
+  "sirketler": [
+    { "kod": "10", "ad": "Has Avcılar",    "lokasyon_kodu": "110", "lokasyon_adi": "Has Avcılar",       "muhasebe_sirketi": "10", "bayi_kodu": "02100"  },
+    { "kod": "14", "ad": "Hadımköy",       "lokasyon_kodu": "140", "lokasyon_adi": "Has Hadımköy SR",   "muhasebe_sirketi": "10", "bayi_kodu": "02100E" },
+    { "kod": "15", "ad": "Otoport",        "lokasyon_kodu": "170", "lokasyon_adi": "Has Otoport",       "muhasebe_sirketi": "10", "bayi_kodu": "02100G" },
+    { "kod": "20", "ad": "İzmir MB",       "lokasyon_kodu": "210", "lokasyon_adi": "Has Bornova MB SR", "muhasebe_sirketi": "20", "bayi_kodu": "01005"  },
+    { "kod": "40", "ad": "Has Izmir Yeni", "lokasyon_kodu": "440", "lokasyon_adi": "Has Izmir Yeni",    "muhasebe_sirketi": "40", "bayi_kodu": "02135"  },
+    { "kod": "42", "ad": "Has Izmir DT",   "lokasyon_kodu": "420", "lokasyon_adi": "Has Izmir DT",      "muhasebe_sirketi": "40", "bayi_kodu": "02135A" }
+  ]
+}

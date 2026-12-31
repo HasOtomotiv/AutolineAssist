@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -13,7 +16,7 @@ import (
 )
 
 var (
-	// ErrNotConfigured means that there is no usable edoc.toml.
+	// ErrNotConfigured means that there is no usable [edoc] section.
 	ErrNotConfigured = errors.New("e-document integrator is not configured")
 	// ErrNotFound means that the integrator has no invoice with this ETTN.
 	ErrNotFound = errors.New("invoice not found")
@@ -21,7 +24,7 @@ var (
 
 const requestTimeout = 90 * time.Second
 
-// Config holds the integrator account (edoc.toml).
+// Config holds the integrator account, the [edoc] section of the config file.
 type Config struct {
 	Provider string // "elogo" or "efinans"
 	User     string
@@ -31,26 +34,29 @@ type Config struct {
 	UserURL  string // optional, eFinans login service
 }
 
-// LoadConfig reads the file. A missing file returns ErrNotConfigured.
+// LoadConfig reads the [edoc] section of the file. Without it ErrNotConfigured is
+// returned.
 func LoadConfig(file string) (Config, error) {
-	var c Config
-	if _, err := toml.DecodeFile(file, &c); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return c, ErrNotConfigured
-		}
-		return c, fmt.Errorf("read %s: %w", file, err)
+	var f struct {
+		Edoc Config
 	}
-	return c, c.validate()
+	if _, err := toml.DecodeFile(file, &f); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return f.Edoc, ErrNotConfigured
+		}
+		return f.Edoc, fmt.Errorf("read %s: %w", file, err)
+	}
+	return f.Edoc, f.Edoc.validate()
 }
 
 func (c Config) validate() error {
 	switch {
 	case c.User == "" || c.Password == "":
-		return fmt.Errorf("%w: user and password are required", ErrNotConfigured)
+		return fmt.Errorf("%w: user and password are required in [edoc]", ErrNotConfigured)
 	case c.Provider == "elogo":
 		return nil
 	case c.Provider == "efinans" && c.VKN == "":
-		return fmt.Errorf("%w: vkn is required for efinans", ErrNotConfigured)
+		return fmt.Errorf("%w: vkn is required in [edoc] for efinans", ErrNotConfigured)
 	case c.Provider == "efinans":
 		return nil
 	}
@@ -71,12 +77,32 @@ func (c Config) Fetch(ctx context.Context, ettn string) (*Invoice, error) {
 		data, err = c.fetchEFinans(ctx, ettn)
 	}
 	if err != nil {
-		return nil, err
+		return nil, readableFault(err)
 	}
 	if len(data) == 0 {
 		return nil, ErrNotFound
 	}
 	return Parse(data)
+}
+
+var (
+	faultString = regexp.MustCompile(`(?s)<faultstring[^>]*>(.*?)</faultstring>`)
+	faultCode   = regexp.MustCompile(`<faultcode[^>]*>(?:\w+:)?(.*?)</faultcode>`)
+)
+
+// readableFault replaces a raw SOAP fault in the error text by its message.
+func readableFault(err error) error {
+	text := err.Error()
+	fault := faultString.FindStringSubmatch(text)
+	if fault == nil {
+		return err
+	}
+	prefix, _, _ := strings.Cut(text, "<")
+	message := strings.TrimSpace(html.UnescapeString(fault[1]))
+	if code := faultCode.FindStringSubmatch(text); code != nil {
+		message += " (" + code[1] + ")"
+	}
+	return errors.New(prefix + message)
 }
 
 func (c Config) fetchELogo(ettn string) ([]byte, error) {

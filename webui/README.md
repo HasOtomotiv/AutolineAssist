@@ -1,29 +1,27 @@
-# autolineasist
+# Autoline Assist Web UI
 
-## Project setup
-```
+Based on the official PrimeVue `vite-ts-quickstart` example.
+
+Vue 3 + TypeScript + PrimeVue 5 front end for Autoline Assist. Only the standard `primevue` components are used (no PrimeUI Pro, no PrimeBlocks).
+
+## Run it
+
+```bash
 npm install
+cp .env.example .env.local   # then enter the PrimeUI license key
+npm run dev
 ```
 
-### Compiles and hot-reloads for development
-```
-npm run serve
-```
+The dev server forwards `/AutolineAssist/api` to the Go backend at `http://localhost:8080` (`vite.config.ts`).
 
-### Compiles and minifies for production
-```
-npm run build
-```
+`npm run build` writes `dist`, which `embed.go` embeds into the exe.
 
-### Run your tests
-```
-npm run test
-```
+## Where to look
 
-### Lints and fixes files
-```
-npm run lint
-```
+- `src/main.ts` sets up PrimeVue with the Aura preset.
+- `src/router.ts` defines the pages in `src/views`.
+- `src/api.ts` contains the backend calls.
+- `vite.config.ts` adds `PrimeVueResolver`, so the templates use the components without import lines.
+- `src/composables/useLayout.js` switches dark mode and changes the colors at runtime.
 
-### Customize configuration
-See [Configuration Reference](https://cli.vuejs.org/config/).
+Read more in the [PrimeVue Vite guide](https://primevue.dev/vite).
